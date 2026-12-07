@@ -13,6 +13,7 @@ namespace direct_module.Discovery
         private static readonly TimeSpan StateTimeout = TimeSpan.FromSeconds(5);
         private static readonly TimeSpan RequestAdvertisementDuration = TimeSpan.FromSeconds(10);
         private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+        private readonly object _restoreLock = new();
         private BluetoothLEAdvertisementPublisher? _publisher;
         private TaskCompletionSource<BluetoothLEAdvertisementPublisherStatus>? _statusChanged;
         private CancellationTokenSource? _requestRestoreCts;
@@ -53,7 +54,10 @@ namespace direct_module.Discovery
 
             CancelRequestRestore();
             var restoreCts = new CancellationTokenSource();
-            _requestRestoreCts = restoreCts;
+            lock (_restoreLock)
+            {
+                _requestRestoreCts = restoreCts;
+            }
             string requestId = Guid.NewGuid().ToString("N")[..4];
             string requestPayload = $"DR|{_sourceShortSessionId}|{targetShortSessionId}|{_sourceRoleKey}|{requestId}";
 
@@ -194,31 +198,31 @@ namespace direct_module.Discovery
             TimeSpan timeout)
         {
             DateTime deadline = DateTime.UtcNow + timeout;
-            while (publisher.Status != expectedStatus)
+            while (true)
             {
-                if (publisher.Status == BluetoothLEAdvertisementPublisherStatus.Aborted)
+                TaskCompletionSource<BluetoothLEAdvertisementPublisherStatus> completion =
+                    CreateStatusCompletionSource();
+                Interlocked.Exchange(ref _statusChanged, completion);
+
+                BluetoothLEAdvertisementPublisherStatus currentStatus = publisher.Status;
+                if (currentStatus == expectedStatus ||
+                    currentStatus == BluetoothLEAdvertisementPublisherStatus.Aborted)
                 {
-                    return publisher.Status;
+                    return currentStatus;
                 }
 
                 TimeSpan remaining = deadline - DateTime.UtcNow;
                 if (remaining <= TimeSpan.Zero)
                 {
-                    throw new TimeoutException($"BLE広告状態待機タイムアウト: Expected={expectedStatus}, Actual={publisher.Status}");
+                    throw new TimeoutException($"BLE広告状態待機タイムアウト: Expected={expectedStatus}, Actual={currentStatus}");
                 }
 
-                TaskCompletionSource<BluetoothLEAdvertisementPublisherStatus> completion =
-                    _statusChanged ??= CreateStatusCompletionSource();
                 Task completed = await Task.WhenAny(completion.Task, Task.Delay(remaining));
                 if (completed != completion.Task)
                 {
                     throw new TimeoutException($"BLE広告状態待機タイムアウト: Expected={expectedStatus}, Actual={publisher.Status}");
                 }
-
-                _statusChanged = CreateStatusCompletionSource();
             }
-
-            return publisher.Status;
         }
 
         private void OnStatusChanged(
@@ -241,8 +245,13 @@ namespace direct_module.Discovery
 
         private void CancelRequestRestore()
         {
-            CancellationTokenSource? restore = _requestRestoreCts;
-            _requestRestoreCts = null;
+            CancellationTokenSource? restore;
+            lock (_restoreLock)
+            {
+                restore = _requestRestoreCts;
+                _requestRestoreCts = null;
+            }
+
             if (restore == null)
             {
                 return;
@@ -262,8 +271,14 @@ namespace direct_module.Discovery
                 return "PC";
             }
 
+            string sanitized = text.Replace('|', '_').Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (string.IsNullOrWhiteSpace(sanitized))
+            {
+                return "PC";
+            }
+
             var result = new StringBuilder();
-            foreach (Rune rune in text.EnumerateRunes())
+            foreach (Rune rune in sanitized.EnumerateRunes())
             {
                 string value = rune.ToString();
                 if (Encoding.UTF8.GetByteCount(result.ToString()) + Encoding.UTF8.GetByteCount(value) > maxBytes)

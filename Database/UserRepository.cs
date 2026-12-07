@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Globalization;
 using Microsoft.Data.Sqlite;
 using direct_module.Models;
 
@@ -21,7 +22,7 @@ namespace direct_module.Database
             using var connection = _databaseService.GetConnection();
             connection.Open();
 
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
             command.CommandText =
             @"
             SELECT
@@ -47,7 +48,7 @@ namespace direct_module.Database
                 DeviceId = reader.GetString(0),
                 MachineName = reader.GetString(1),
                 DisplayName = reader.GetString(2),
-                CreatedAt = DateTime.Parse(reader.GetString(3))
+                CreatedAt = DateTime.Parse(reader.GetString(3), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind)
             };
         }
 
@@ -59,7 +60,7 @@ namespace direct_module.Database
             using var connection = _databaseService.GetConnection();
             connection.Open();
 
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
 
             command.CommandText =
             @"

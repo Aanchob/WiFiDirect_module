@@ -29,6 +29,13 @@ namespace direct_module.Services
         private const int ChunkSize = 128 * 1024;
         private static readonly TimeSpan AttachmentRetention = TimeSpan.FromDays(30);
         private static readonly TimeSpan PartialFileRetention = TimeSpan.FromDays(1);
+        private static readonly TimeSpan IncomingSessionIdleTimeout = TimeSpan.FromMinutes(30);
+        private static readonly HashSet<string> WindowsReservedFileNames = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+        };
 
         private readonly Dictionary<string, IncomingFileSession> _incomingFiles = new(StringComparer.OrdinalIgnoreCase);
         private readonly string _attachmentsDirectory;
@@ -53,6 +60,7 @@ namespace direct_module.Services
             EnsureAttachmentsDirectory();
             LogReceived?.Invoke($"Attachments directory resolved: {_attachmentsDirectory}");
             LogReceived?.Invoke($"Attachments directory exists: {Directory.Exists(_attachmentsDirectory)}");
+            CleanupStaleIncomingSessions();
             CleanupTemporaryFiles();
         }
 
@@ -188,6 +196,7 @@ namespace direct_module.Services
 
             string fileName = SafeFileName(message.FileName);
             EnsureAttachmentsDirectory();
+            CleanupStaleIncomingSessions();
             string partFilePath = Path.Combine(_attachmentsDirectory, $"{fileId}.part");
 
             lock (_incomingFiles)
@@ -265,6 +274,7 @@ namespace direct_module.Services
                 await stream.WriteAsync(chunk);
                 session.ReceivedChunkIndexes.Add(chunkIndex);
                 session.ReceivedBytes += chunk.Length;
+                session.LastUpdatedUtc = DateTime.UtcNow;
 
                 double percent = session.FileSize > 0
                     ? Math.Min(100, session.ReceivedBytes * 100.0 / session.FileSize)
@@ -307,6 +317,7 @@ namespace direct_module.Services
             EnsureAttachmentsDirectory();
             await WaitForExpectedChunksAsync(session);
 
+            bool movedSuccessfully = false;
             await session.Gate.WaitAsync();
             try
             {
@@ -323,8 +334,14 @@ namespace direct_module.Services
                         $"File receive size mismatch: {session.FileName} bytes={session.ReceivedBytes}/{session.FileSize}");
                 }
 
+                if (!File.Exists(session.PartFilePath))
+                {
+                    throw new FileNotFoundException("Temporary attachment file was not found.", session.PartFilePath);
+                }
+
                 string finalPath = GetUniqueFilePath(_attachmentsDirectory, session.FileName);
                 File.Move(session.PartFilePath, finalPath);
+                movedSuccessfully = true;
 
                 ProgressChanged?.Invoke(new FileTransferProgress
                 {
@@ -345,17 +362,18 @@ namespace direct_module.Services
             }
             finally
             {
-                try
+                if (!movedSuccessfully)
                 {
-                    lock (_incomingFiles)
-                    {
-                        _incomingFiles.Remove(session.FileId);
-                    }
+                    TryDeleteFile(session.PartFilePath);
                 }
-                finally
+
+                lock (_incomingFiles)
                 {
-                    session.Gate.Release();
+                    _incomingFiles.Remove(session.FileId);
                 }
+
+                session.Gate.Release();
+                session.Gate.Dispose();
             }
         }
 
@@ -475,6 +493,49 @@ namespace direct_module.Services
             }
         }
 
+        private void CleanupStaleIncomingSessions()
+        {
+            DateTime cutoff = DateTime.UtcNow - IncomingSessionIdleTimeout;
+            List<IncomingFileSession> expired = new();
+
+            lock (_incomingFiles)
+            {
+                foreach (IncomingFileSession session in _incomingFiles.Values)
+                {
+                    if (session.LastUpdatedUtc < cutoff)
+                    {
+                        expired.Add(session);
+                    }
+                }
+
+                foreach (IncomingFileSession session in expired)
+                {
+                    _incomingFiles.Remove(session.FileId);
+                }
+            }
+
+            foreach (IncomingFileSession session in expired)
+            {
+                TryDeleteFile(session.PartFilePath);
+                session.Gate.Dispose();
+                LogReceived?.Invoke($"Stale incoming file session cleaned up: {session.FileName} ({session.FileId})");
+            }
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
+                {
+                    File.Delete(path);
+                }
+            }
+            catch
+            {
+            }
+        }
+
         private static string SafeFileName(string? fileName)
         {
             string value = string.IsNullOrWhiteSpace(fileName)
@@ -484,6 +545,18 @@ namespace direct_module.Services
             foreach (char invalid in Path.GetInvalidFileNameChars())
             {
                 value = value.Replace(invalid, '_');
+            }
+
+            value = value.Trim().TrimEnd('.', ' ');
+            if (string.IsNullOrWhiteSpace(value) || value == "." || value == "..")
+            {
+                return "received_file";
+            }
+
+            string stem = Path.GetFileNameWithoutExtension(value);
+            if (WindowsReservedFileNames.Contains(stem))
+            {
+                value = $"_{value}";
             }
 
             return value;
@@ -532,6 +605,7 @@ namespace direct_module.Services
             public string PartFilePath { get; init; } = "";
             public long ReceivedBytes { get; set; }
             public HashSet<int> ReceivedChunkIndexes { get; } = new();
+            public DateTime LastUpdatedUtc { get; set; } = DateTime.UtcNow;
             public SemaphoreSlim Gate { get; } = new(1, 1);
         }
     }

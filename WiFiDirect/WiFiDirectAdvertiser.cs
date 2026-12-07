@@ -209,31 +209,31 @@ namespace direct_module.WiFiDirect
         {
             DateTime deadline = DateTime.UtcNow + timeout;
 
-            while (publisher.Status != expectedStatus)
+            while (true)
             {
-                if (publisher.Status == WiFiDirectAdvertisementPublisherStatus.Aborted)
+                TaskCompletionSource<WiFiDirectAdvertisementPublisherStatus> completion =
+                    CreateStatusCompletionSource();
+                Interlocked.Exchange(ref _statusChanged, completion);
+
+                WiFiDirectAdvertisementPublisherStatus currentStatus = publisher.Status;
+                if (currentStatus == expectedStatus ||
+                    currentStatus == WiFiDirectAdvertisementPublisherStatus.Aborted)
                 {
-                    return publisher.Status;
+                    return currentStatus;
                 }
 
                 TimeSpan remaining = deadline - DateTime.UtcNow;
                 if (remaining <= TimeSpan.Zero)
                 {
-                    throw new TimeoutException($"Advertisement状態待機がタイムアウトしました。Expected={expectedStatus}, Actual={publisher.Status}");
+                    throw new TimeoutException($"Advertisement状態待機がタイムアウトしました。Expected={expectedStatus}, Actual={currentStatus}");
                 }
 
-                TaskCompletionSource<WiFiDirectAdvertisementPublisherStatus> completion =
-                    _statusChanged ??= CreateStatusCompletionSource();
                 Task completed = await Task.WhenAny(completion.Task, Task.Delay(remaining));
                 if (completed != completion.Task)
                 {
                     throw new TimeoutException($"Advertisement状態待機がタイムアウトしました。Expected={expectedStatus}, Actual={publisher.Status}");
                 }
-
-                _statusChanged = CreateStatusCompletionSource();
             }
-
-            return publisher.Status;
         }
 
         private static TaskCompletionSource<WiFiDirectAdvertisementPublisherStatus> CreateStatusCompletionSource()
@@ -262,9 +262,10 @@ namespace direct_module.WiFiDirect
 
             try
             {
-                string payload = string.IsNullOrWhiteSpace(displayName)
+                string sanitizedDisplayName = displayName.Replace('|', '_').Replace('\r', ' ').Replace('\n', ' ').Trim();
+                string payload = string.IsNullOrWhiteSpace(sanitizedDisplayName)
                     ? $"DCHAT|{shortSessionId}"
-                    : $"DCHAT|{displayName}|{shortSessionId}";
+                    : $"DCHAT|{sanitizedDisplayName}|{shortSessionId}";
                 var informationElement = new WiFiDirectInformationElement
                 {
                     Oui = CreateBuffer(new byte[] { 0x44, 0x43, 0x48 }),

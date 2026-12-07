@@ -19,14 +19,25 @@ Run("single registry candidate is not merged", () =>
     Equal(2, registry.Peers.Count);
 });
 
-Run("partial names stay unmatched", () =>
+Run("unique partial name becomes provisional", () =>
 {
     PeerMatchEvaluation result = PeerMatchService.Evaluate(
         Ble("ACHO", "1111"),
         Wifi("ACHO_TEST"),
         roleCompatible: true);
-    Equal(PeerMatchState.Unmatched, result.State);
+    Equal(PeerMatchState.Provisional, result.State);
+    Equal(45, result.Score);
     True(result.IsPartialNameCandidate);
+});
+
+Run("multiple partial-name candidates are not auto-merged", () =>
+{
+    PeerRegistryService registry = RegistryForLocalClient();
+    registry.Register(Wifi("ACHO_PC1", "wifi-1"));
+    registry.Register(Wifi("ACHO_PC2", "wifi-2"));
+    PeerRegistrationResult result = registry.Register(Ble("ACHO", "1111"));
+    Equal(PeerRegistrationKind.Added, result.Kind);
+    Equal(3, registry.Peers.Count);
 });
 
 Run("role conflict prevents provisional match", () =>

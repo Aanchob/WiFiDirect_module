@@ -69,7 +69,12 @@ namespace direct_module.WiFiDirect
                     ? WiFiDirectDevice.GetDeviceSelector(WiFiDirectDeviceSelectorType.AssociationEndpoint)
                     : WiFiDirectDevice.GetDeviceSelector();
 
-                var watcher = DeviceInformation.CreateWatcher(selector);
+                string[] additionalProperties =
+                {
+                    "System.Devices.WiFiDirect.InformationElements"
+                };
+
+                var watcher = DeviceInformation.CreateWatcher(selector, additionalProperties);
                 _watcher = watcher;
                 watcher.Added += OnDeviceAdded;
                 watcher.Updated += OnDeviceUpdated;

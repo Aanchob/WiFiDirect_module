@@ -30,14 +30,25 @@ namespace direct_module
                 ? "chat"
                 : message.Type;
 
-            switch (messageType.ToLowerInvariant())
+            string normalizedType = messageType.ToLowerInvariant();
+            if (normalizedType == "hello")
             {
-                case "hello":
-                    EnqueueAsyncSafely(
-                        () => HandleHelloMessageAsync(message, sourceConnection),
-                        "HELLO受信処理");
-                    return;
+                EnqueueAsyncSafely(
+                    () => HandleHelloMessageAsync(message, sourceConnection),
+                    "HELLO受信処理");
+                return;
+            }
 
+            if (!sourceConnection.IsHelloVerified)
+            {
+                EnqueueLog(
+                    $"HELLO未確認の接続からメッセージ({messageType})を受信したため破棄しました: Peer={GetConnectionPeerName(sourceConnection)}",
+                    LogLevel.Error);
+                return;
+            }
+
+            switch (normalizedType)
+            {
                 case "chat":
                     break;
 

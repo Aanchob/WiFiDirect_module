@@ -41,6 +41,13 @@ namespace direct_module
                 _chatConnectionManager.AddConnection(connection);
                 await connection.AttachAcceptedSocketAsync(socket);
 
+                if (!connection.IsConnected)
+                {
+                    _chatConnectionManager.RemoveConnection(connection);
+                    AddLog("Host: Client TCP接続の受け入れ準備に失敗したため破棄しました", LogLevel.Error);
+                    return;
+                }
+
                 AddLog($"Host: Client TCP接続を追加 Count={_chatConnectionManager.ConnectedCount}");
                 AddConnectedPeerDisplay(connection);
 

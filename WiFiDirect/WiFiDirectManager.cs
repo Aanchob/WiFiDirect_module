@@ -84,6 +84,7 @@ namespace direct_module.WiFiDirect
 
             foreach (WiFiDirectSession session in sessions)
             {
+                session.Device.ConnectionStatusChanged -= OnSessionConnectionStatusChanged;
                 session.Dispose();
             }
         }
@@ -132,12 +133,58 @@ namespace direct_module.WiFiDirect
 
         private void OnConnectorConnected(WiFiDirectSession session)
         {
+            List<WiFiDirectSession> replacedSessions = new();
             lock (_sessionsGate)
             {
+                string deviceId = session.Device.DeviceId;
+                for (int i = _sessions.Count - 1; i >= 0; i--)
+                {
+                    WiFiDirectSession existing = _sessions[i];
+                    if (string.Equals(existing.Device.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        _sessions.RemoveAt(i);
+                        replacedSessions.Add(existing);
+                    }
+                }
+
+                session.Device.ConnectionStatusChanged += OnSessionConnectionStatusChanged;
                 _sessions.Add(session);
             }
+
+            foreach (WiFiDirectSession replaced in replacedSessions)
+            {
+                replaced.Device.ConnectionStatusChanged -= OnSessionConnectionStatusChanged;
+                replaced.Dispose();
+            }
+
             LogReceived?.Invoke($"Manager: Wi-Fi Direct接続完了: {session.Peer.DisplayName}");
             Connected?.Invoke(session.Peer);
+        }
+
+        private void OnSessionConnectionStatusChanged(WiFiDirectDevice sender, object args)
+        {
+            if (sender.ConnectionStatus != WiFiDirectConnectionStatus.Disconnected)
+            {
+                return;
+            }
+
+            WiFiDirectSession? disconnectedSession = null;
+            lock (_sessionsGate)
+            {
+                int index = _sessions.FindIndex(session => ReferenceEquals(session.Device, sender));
+                if (index >= 0)
+                {
+                    disconnectedSession = _sessions[index];
+                    _sessions.RemoveAt(index);
+                }
+            }
+
+            if (disconnectedSession != null)
+            {
+                disconnectedSession.Device.ConnectionStatusChanged -= OnSessionConnectionStatusChanged;
+                LogReceived?.Invoke($"Manager: Wi-Fi Directセッション切断を検知して解放しました: {disconnectedSession.Peer.DisplayName}");
+                disconnectedSession.Dispose();
+            }
         }
 
         private void OnScannerPeerFound(PeerInfo peer)

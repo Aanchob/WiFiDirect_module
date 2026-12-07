@@ -23,16 +23,30 @@ namespace direct_module
 
         public Visibility FileButtonVisibility => IsFile ? Visibility.Visible : Visibility.Collapsed;
 
+        private BitmapImage? _imageSource;
+
         public BitmapImage? ImageSource
         {
             get
             {
+                if (_imageSource != null)
+                {
+                    return _imageSource;
+                }
+
                 if (!IsImage || !File.Exists(LocalFilePath))
                 {
                     return null;
                 }
 
-                return new BitmapImage(new Uri(LocalFilePath));
+                string fullPath = Path.GetFullPath(LocalFilePath);
+                if (!Uri.TryCreate(fullPath, UriKind.Absolute, out Uri? imageUri))
+                {
+                    return null;
+                }
+
+                _imageSource = new BitmapImage(imageUri);
+                return _imageSource;
             }
         }
 
