@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.Globalization;
 using Microsoft.Data.Sqlite;
 using direct_module.Models;
 
@@ -22,7 +23,7 @@ namespace direct_module.Database
             using var connection = _databaseService.GetConnection();
             connection.Open();
 
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
 
             command.CommandText =
             @"
@@ -72,7 +73,7 @@ namespace direct_module.Database
             using var connection = _databaseService.GetConnection();
             connection.Open();
 
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
 
             command.CommandText =
             @"
@@ -101,7 +102,7 @@ namespace direct_module.Database
                     ReceiverId = reader.GetString(3),
                     ReceiverName = reader.GetString(4),
                     Message = reader.GetString(5),
-                    SendTime = DateTime.Parse(reader.GetString(6)),
+                    SendTime = DateTime.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                     IsMine = reader.GetInt32(7) == 1
                 });
             }
@@ -119,7 +120,7 @@ namespace direct_module.Database
             using var connection = _databaseService.GetConnection();
             connection.Open();
 
-            var command = connection.CreateCommand();
+            using var command = connection.CreateCommand();
 
             command.CommandText =
             @"
@@ -151,7 +152,7 @@ namespace direct_module.Database
                     ReceiverId = reader.GetString(3),
                     ReceiverName = reader.GetString(4),
                     Message = reader.GetString(5),
-                    SendTime = DateTime.Parse(reader.GetString(6)),
+                    SendTime = DateTime.Parse(reader.GetString(6), CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind),
                     IsMine = reader.GetInt32(7) == 1
                 });
             }

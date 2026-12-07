@@ -21,6 +21,8 @@ namespace direct_module.Network
         private static readonly byte[] HandshakeMagic = Encoding.ASCII.GetBytes("NOVA-ECDH-1|");
 
         private readonly bool _useEcdhHandshake;
+        private readonly object _stateLock = new();
+        private readonly object _cryptoLock = new();
         private readonly object _sendQueueLock = new();
         private readonly Queue<PendingSend> _highPrioritySends = new();
         private readonly Queue<PendingSend> _normalPrioritySends = new();
@@ -30,8 +32,8 @@ namespace direct_module.Network
         private StreamSocket? _socket;
         private DataWriter? _writer;
         private DataReader? _reader;
-        private bool _isConnected;
-        private bool _isReceiveLoopStarted;
+        private volatile bool _isConnected;
+        private volatile bool _isReceiveLoopStarted;
         private bool _isSendLoopStarted;
         private bool _disconnectNotified;
 
@@ -124,6 +126,7 @@ namespace direct_module.Network
                 RemoteIpAddress = ipAddress;
                 AttachSocket(socket);
                 await InitializeCryptoAsync(isInitiator: true);
+                MarkConnectedOrThrow(socket);
                 StartSendLoop();
 
                 LogReceived?.Invoke("Chat TCP ConnectAsync完了");
@@ -157,6 +160,7 @@ namespace direct_module.Network
 
                 AttachSocket(socket);
                 await InitializeCryptoAsync(isInitiator: false);
+                MarkConnectedOrThrow(socket);
                 StartSendLoop();
 
                 LogReceived?.Invoke("Chat TCP接続成功");
@@ -335,24 +339,40 @@ namespace direct_module.Network
 
         private async Task WriteMessageAsync(ChatMessage message)
         {
-            if (!_isConnected || _writer == null)
+            DataWriter? writer = _writer;
+            if (!_isConnected || writer == null)
             {
                 throw new IOException("Chat TCP is not connected.");
             }
 
             string json = JsonSerializer.Serialize(message);
             byte[] plainBytes = Encoding.UTF8.GetBytes(json);
-            byte[] encryptedBytes = _messageCrypto.Encrypt(plainBytes);
+            byte[] encryptedBytes;
+            lock (_cryptoLock)
+            {
+                if (!_isConnected)
+                {
+                    throw new IOException("Chat TCP is not connected.");
+                }
 
-            _writer.WriteUInt32((uint)encryptedBytes.Length);
-            _writer.WriteBytes(encryptedBytes);
+                encryptedBytes = _messageCrypto.Encrypt(plainBytes);
+            }
+
+            if (encryptedBytes.Length == 0 || encryptedBytes.Length > MaxMessageBytes)
+            {
+                throw new InvalidOperationException(
+                    $"送信メッセージサイズが上限を超えています: {encryptedBytes.Length} bytes (上限: {MaxMessageBytes} bytes)");
+            }
+
+            writer.WriteUInt32((uint)encryptedBytes.Length);
+            writer.WriteBytes(encryptedBytes);
 
             var storeWatch = Stopwatch.StartNew();
-            await _writer.StoreAsync();
+            await writer.StoreAsync();
             LogReceived?.Invoke($"StoreAsync: {storeWatch.ElapsedMilliseconds}ms");
 
             var flushWatch = Stopwatch.StartNew();
-            await _writer.FlushAsync();
+            await writer.FlushAsync();
             LogReceived?.Invoke($"FlushAsync: {flushWatch.ElapsedMilliseconds}ms");
 
             LogReceived?.Invoke("Chat TCP送信成功");
@@ -397,7 +417,8 @@ namespace direct_module.Network
 
         public async Task ReceiveLoopAsync()
         {
-            if (_reader == null)
+            DataReader? reader = _reader;
+            if (reader == null)
             {
                 return;
             }
@@ -406,31 +427,40 @@ namespace direct_module.Network
             {
                 while (_isConnected)
                 {
-                    bool lengthRead = await LoadExactAsync(sizeof(uint), "length");
+                    bool lengthRead = await LoadExactAsync(reader, sizeof(uint), "length");
                     if (!lengthRead)
                     {
                         LogReceived?.Invoke("Chat TCP切断: lengthを読み取れませんでした");
                         break;
                     }
 
-                    uint messageLength = _reader.ReadUInt32();
+                    uint messageLength = reader.ReadUInt32();
                     if (messageLength == 0 || messageLength > MaxMessageBytes)
                     {
                         LogReceived?.Invoke($"不正なメッセージ長: {messageLength}");
                         break;
                     }
 
-                    bool bodyRead = await LoadExactAsync(messageLength, "body");
+                    bool bodyRead = await LoadExactAsync(reader, messageLength, "body");
                     if (!bodyRead)
                     {
-                        LogReceived?.Invoke($"本文不足: {_reader.UnconsumedBufferLength}/{messageLength}");
+                        LogReceived?.Invoke($"本文不足: {reader.UnconsumedBufferLength}/{messageLength}");
                         break;
                     }
 
                     byte[] encryptedBytes = new byte[messageLength];
-                    _reader.ReadBytes(encryptedBytes);
+                    reader.ReadBytes(encryptedBytes);
 
-                    byte[] plainBytes = _messageCrypto.Decrypt(encryptedBytes);
+                    byte[] plainBytes;
+                    lock (_cryptoLock)
+                    {
+                        if (!_isConnected)
+                        {
+                            break;
+                        }
+
+                        plainBytes = _messageCrypto.Decrypt(encryptedBytes);
+                    }
                     string json = Encoding.UTF8.GetString(plainBytes);
                     ChatMessage? message;
 
@@ -487,31 +517,46 @@ namespace direct_module.Network
 
         public void Close()
         {
-            bool shouldNotify = _isConnected || IsReady || IsHelloVerified || IsPingWaiting;
+            bool shouldNotify;
+            DataReader? reader;
+            DataWriter? writer;
+            StreamSocket? socket;
 
-            _isConnected = false;
-            _isReceiveLoopStarted = false;
-            IsPreparing = false;
-            IsPingWaiting = false;
-            IsHelloVerified = false;
-            IsReady = false;
+            lock (_stateLock)
+            {
+                shouldNotify = _isConnected || IsReady || IsHelloVerified || IsPingWaiting;
+
+                _isConnected = false;
+                _isReceiveLoopStarted = false;
+                IsPreparing = false;
+                IsPingWaiting = false;
+                IsHelloVerified = false;
+                IsReady = false;
+
+                reader = _reader;
+                writer = _writer;
+                socket = _socket;
+                _reader = null;
+                _writer = null;
+                _socket = null;
+            }
+
             FailPendingSends(new IOException("Chat TCP connection was closed."));
             _sendSignal.Release();
 
-            _reader?.DetachStream();
-            _writer?.DetachStream();
+            // ソケットを先に閉じて待機中のLoadAsync/StoreAsyncを中断させる。
+            SafeDispose(() => socket?.Dispose());
+            SafeDispose(() => reader?.DetachStream());
+            SafeDispose(() => writer?.DetachStream());
+            SafeDispose(() => reader?.Dispose());
+            SafeDispose(() => writer?.Dispose());
 
-            _reader?.Dispose();
-            _writer?.Dispose();
-            _socket?.Dispose();
-
-            _reader = null;
-            _writer = null;
-            _socket = null;
-
-            if (_useEcdhHandshake && _messageCrypto is not NoOpMessageCrypto)
+            lock (_cryptoLock)
             {
-                SetMessageCrypto(new NoOpMessageCrypto(), ownsMessageCrypto: true);
+                if (_useEcdhHandshake && _messageCrypto is not NoOpMessageCrypto)
+                {
+                    SetMessageCryptoCore(new NoOpMessageCrypto(), ownsMessageCrypto: true);
+                }
             }
 
             MarkDisconnected(shouldNotify);
@@ -519,31 +564,51 @@ namespace direct_module.Network
 
         private void AttachSocket(StreamSocket socket)
         {
-            _socket = socket;
-            _writer = new DataWriter(socket.OutputStream)
+            lock (_stateLock)
             {
-                ByteOrder = ByteOrder.LittleEndian
-            };
+                _socket = socket;
+                _writer = new DataWriter(socket.OutputStream)
+                {
+                    ByteOrder = ByteOrder.LittleEndian
+                };
+                _reader = new DataReader(socket.InputStream)
+                {
+                    ByteOrder = ByteOrder.LittleEndian,
+                    InputStreamOptions = InputStreamOptions.Partial
+                };
+                _isConnected = false;
+                _isReceiveLoopStarted = false;
+                _disconnectNotified = false;
+            }
+
             LogReceived?.Invoke("DataWriter作成完了");
-            _reader = new DataReader(socket.InputStream)
-            {
-                ByteOrder = ByteOrder.LittleEndian,
-                InputStreamOptions = InputStreamOptions.Partial
-            };
             LogReceived?.Invoke("DataReader作成完了");
-            _isConnected = true;
-            _isReceiveLoopStarted = false;
-            _disconnectNotified = false;
+        }
+
+        private void MarkConnectedOrThrow(StreamSocket expectedSocket)
+        {
+            lock (_stateLock)
+            {
+                if (!ReferenceEquals(_socket, expectedSocket))
+                {
+                    throw new IOException("Chat TCP connection was closed during handshake.");
+                }
+
+                _isConnected = true;
+            }
         }
 
         private void MarkDisconnected(bool shouldNotify)
         {
-            if (!shouldNotify || _disconnectNotified)
+            lock (_stateLock)
             {
-                return;
-            }
+                if (!shouldNotify || _disconnectNotified)
+                {
+                    return;
+                }
 
-            _disconnectNotified = true;
+                _disconnectNotified = true;
+            }
             _isConnected = false;
             _isReceiveLoopStarted = false;
             IsReady = false;
@@ -662,17 +727,22 @@ namespace direct_module.Network
             return ReadPublicKeyFromHandshakePayload(payload);
         }
 
-        private async Task<bool> LoadExactAsync(uint bytesToRead, string label)
+        private Task<bool> LoadExactAsync(uint bytesToRead, string label)
         {
-            if (_reader == null)
+            return LoadExactAsync(_reader, bytesToRead, label);
+        }
+
+        private async Task<bool> LoadExactAsync(DataReader? reader, uint bytesToRead, string label)
+        {
+            if (reader == null)
             {
                 return false;
             }
 
-            while (_reader.UnconsumedBufferLength < bytesToRead)
+            while (reader.UnconsumedBufferLength < bytesToRead)
             {
-                uint need = bytesToRead - _reader.UnconsumedBufferLength;
-                uint loaded = await _reader.LoadAsync(need);
+                uint need = bytesToRead - reader.UnconsumedBufferLength;
+                uint loaded = await reader.LoadAsync(need);
 
                 if (loaded == 0)
                 {
@@ -712,6 +782,14 @@ namespace direct_module.Network
 
         private void SetMessageCrypto(IMessageCrypto messageCrypto, bool ownsMessageCrypto)
         {
+            lock (_cryptoLock)
+            {
+                SetMessageCryptoCore(messageCrypto, ownsMessageCrypto);
+            }
+        }
+
+        private void SetMessageCryptoCore(IMessageCrypto messageCrypto, bool ownsMessageCrypto)
+        {
             if (_ownsMessageCrypto && _messageCrypto is IDisposable disposable)
             {
                 disposable.Dispose();
@@ -719,6 +797,17 @@ namespace direct_module.Network
 
             _messageCrypto = messageCrypto;
             _ownsMessageCrypto = ownsMessageCrypto;
+        }
+
+        private static void SafeDispose(Action action)
+        {
+            try
+            {
+                action();
+            }
+            catch
+            {
+            }
         }
 
         private void LogException(Exception ex)

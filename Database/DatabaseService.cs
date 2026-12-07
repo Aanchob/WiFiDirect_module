@@ -47,6 +47,9 @@ namespace direct_module.Database
 
             command.CommandText =
             @"
+PRAGMA journal_mode = WAL;
+PRAGMA busy_timeout = 5000;
+
 CREATE TABLE IF NOT EXISTS Users
 (
     DeviceId TEXT PRIMARY KEY,
@@ -73,6 +76,9 @@ CREATE TABLE IF NOT EXISTS ChatMessages
 
     IsMine INTEGER NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS IX_ChatMessages_ConversationId_SendTime
+ON ChatMessages (ConversationId, SendTime);
 ";
 
             command.ExecuteNonQuery();

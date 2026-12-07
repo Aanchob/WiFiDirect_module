@@ -111,12 +111,8 @@ namespace direct_module
             if (PeerList.SelectedItem is PeerInfo peer)
             {
                 canSend = peer.IsGroupChat
-                    ? _chatConnectionManager.Connections.Any(connection => connection.IsConnected && connection.IsReady)
+                    ? readyConnectionCount > 0
                     : PeerConnectionStateService.IsChatReady(peer) && GetConnectionForPeer(peer)?.IsReady == true;
-            }
-            else if (_chatRole == ChatRole.Host)
-            {
-                canSend = _chatConnectionManager.Connections.Any(connection => connection.IsConnected && connection.IsReady);
             }
 
             DispatcherQueue.TryEnqueue(() =>

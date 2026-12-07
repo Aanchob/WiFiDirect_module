@@ -107,8 +107,7 @@ namespace direct_module.Services
             {
                 State = PeerMatchState.Unmatched,
                 Score = score,
-                Reason = partialName ? "名前部分一致のみ" : "強い照合キーなし",
-                IsPartialNameCandidate = partialName
+                Reason = "強い照合キーなし"
             };
         }
 

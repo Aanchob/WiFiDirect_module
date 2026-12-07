@@ -234,9 +234,33 @@ namespace direct_module.Network
             LogReceived?.Invoke($"Host Broadcast対象Connection数: {targets.Count}");
             LogReceived?.Invoke($"ChatConnectionManager: Broadcast開始 TargetCount={targets.Count}, MessageId={message.MessageId}");
 
-            await Task.WhenAll(targets.Select(connection => connection.SendAsync(message)));
+            var sendTasks = targets.Select(async connection =>
+            {
+                try
+                {
+                    await connection.SendAsync(message);
+                    return (Exception?)null;
+                }
+                catch (Exception ex)
+                {
+                    LogReceived?.Invoke(
+                        $"ChatConnectionManager: Broadcast送信失敗 Peer={GetConnectionPeerName(connection)}, {ex.GetType().Name}: {ex.Message}");
+                    connection.Close();
+                    return ex;
+                }
+            }).ToList();
 
-            LogReceived?.Invoke("ChatConnectionManager: Broadcast完了");
+            Exception?[] results = await Task.WhenAll(sendTasks);
+            List<Exception> failures = results.Where(ex => ex != null).Cast<Exception>().ToList();
+            if (targets.Count > 0 && failures.Count == targets.Count)
+            {
+                throw new AggregateException("すべての接続先へのBroadcast送信に失敗しました。", failures);
+            }
+
+            LogReceived?.Invoke(
+                failures.Count == 0
+                    ? "ChatConnectionManager: Broadcast完了"
+                    : $"ChatConnectionManager: Broadcast一部完了 Success={targets.Count - failures.Count}/{targets.Count}");
         }
 
         public bool MarkMessageSeen(string messageId)
